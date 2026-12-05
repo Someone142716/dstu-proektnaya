@@ -541,3 +541,66 @@ class Database:
             "GROUP BY cu.id "
             "ORDER BY c.grade, c.name, s.name"
         )
+
+    # Какие поля можно менять у записей (нужно для редактирования из интерфейса).
+    _UPDATABLE = {
+        "subjects": {"name", "difficulty", "room_type"},
+        "rooms": {"name", "capacity", "room_type"},
+        "teachers": {"full_name", "max_lessons_per_day"},
+        "classes": {"name", "grade", "students_count", "max_lessons_per_day", "home_room_id"},
+        "curriculum": {"class_id", "subject_id", "teacher_id", "hours_per_week"},
+    }
+
+    def update(self, table, item_id, **fields):
+        """Изменяет поля записи: db.update("rooms", 5, name="105", capacity=28)."""
+        allowed = self._UPDATABLE.get(table)
+        if allowed is None:
+            raise ValueError(f"Нельзя изменять таблицу {table}")
+        wrong = set(fields) - allowed
+        if wrong:
+            raise ValueError(f"Нельзя изменять поля: {', '.join(sorted(wrong))}")
+        if not fields:
+            return
+        if table == "curriculum":
+            row = self._fetch_one("SELECT * FROM curriculum WHERE id = ?", (item_id,))
+            if row is None:
+                raise ValueError("Строка учебного плана не найдена")
+            row.update(fields)
+            self._check_teacher_subject(row["teacher_id"], row["subject_id"])
+        columns = ", ".join(f"{name} = ?" for name in fields)
+        self._execute(f"UPDATE {table} SET {columns} WHERE id = ?",
+                      (*fields.values(), item_id))
+
+    def delete_bell(self, lesson_number):
+        self._execute("DELETE FROM bell_schedule WHERE lesson_number = ?", (lesson_number,))
+
+    def get_teacher_subject_ids(self, teacher_id):
+        rows = self._fetch_all(
+            "SELECT subject_id FROM teacher_subjects WHERE teacher_id = ?", (teacher_id,)
+        )
+        return [row["subject_id"] for row in rows]
+
+    def set_teacher_subjects(self, teacher_id, subject_ids):
+        """
+        Заменяет список предметов учителя. Нельзя убрать предмет, который
+        учитель уже ведёт по учебному плану или в закреплённом уроке.
+        """
+        subject_ids = set(subject_ids)
+        used = self._fetch_all(
+            "SELECT DISTINCT s.id, s.name FROM subjects s WHERE s.id IN ("
+            "  SELECT subject_id FROM curriculum WHERE teacher_id = ? "
+            "  UNION SELECT subject_id FROM lessons WHERE teacher_id = ? AND is_locked = 1)",
+            (teacher_id, teacher_id),
+        )
+        blocked = [row["name"] for row in used if row["id"] not in subject_ids]
+        if blocked:
+            raise ValueError(
+                "Нельзя убрать предметы, которые учитель ведёт по учебному плану "
+                "или в закреплённых уроках: " + ", ".join(blocked)
+            )
+        with self.conn:
+            self.conn.execute("DELETE FROM teacher_subjects WHERE teacher_id = ?", (teacher_id,))
+            self.conn.executemany(
+                "INSERT INTO teacher_subjects VALUES (?, ?)",
+                [(teacher_id, subject_id) for subject_id in subject_ids],
+            )
